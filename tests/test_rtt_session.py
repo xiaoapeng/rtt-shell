@@ -72,6 +72,9 @@ class Terminal:
         self.until(raw_input, "rtt-shell did not enable raw keyboard input")
         self.send(data)
 
+    def send_signal(self, signum):
+        os.kill(self.pid, signum)
+
     def read(self, timeout):
         if self.eof or not select.select([self.fd], [], [], timeout)[0]:
             return
@@ -208,6 +211,22 @@ class RttSessionTests(unittest.TestCase):
             terminal.send(b"\003")
             self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
         self.assert_log_order()
+
+    def test_os_signals_keep_log_and_close_probe(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                self.log.write_bytes(PREVIOUS)
+                with self.terminal() as terminal:
+                    self.start_record(terminal, complete=True)
+                    terminal.send_signal(signum)
+                    exit_status = terminal.wait_for_exit()
+                    logged = self.log.read_bytes()
+                    self.assertEqual(
+                        (exit_status, b"TEST: fake probe closed" in terminal.output, logged.endswith(PARTIAL + b"\n")),
+                        (128 + signum, True, True),
+                        f"log={logged!r}, terminal={bytes(terminal.output)!r}",
+                    )
+                self.assert_log_order(COMPLETE)
 
     def test_disconnect_keeps_complete_and_partial_lines_and_returns_failure(self):
         with self.terminal() as terminal:

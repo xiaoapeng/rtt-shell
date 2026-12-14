@@ -26,128 +26,120 @@ namespace fs = std::filesystem;
 
 #define JLINK_SDK_NAME "libjlinkarm"
 #define JLINK_SDK_OBJECT "jlinkarm"
-#define WINDOWS_32_JLINK_SDK_NAME "JLinkARM"
-#define WINDOWS_64_JLINK_SDK_NAME "JLink_x64"
-
-#if defined(_WIN32) || defined(_WIN64)
-static const char* get_appropriate_windows_sdk_name() {
-#if defined(_WIN64) || defined(__x86_64__) || defined(__ppc64__)
-    return WINDOWS_64_JLINK_SDK_NAME;
+#ifdef _WIN32
+static const wchar_t* windows_dll_name() {
+#ifdef _WIN64
+    return L"JLink_x64.dll";
 #else
-    return WINDOWS_32_JLINK_SDK_NAME;
+    return L"JLinkARM.dll";
 #endif
 }
 
-static std::optional<std::string> read_registry_string(HKEY hKey, const std::string& subkey, 
-                                                const std::string& value_name) {
-    HKEY hSubKey = NULL;
-    if (RegOpenKeyExA(hKey, subkey.c_str(), 0, KEY_READ, &hSubKey) != ERROR_SUCCESS) {
+static std::optional<fs::path> existing_dll(const fs::path& candidate) {
+    std::error_code error;
+    if (fs::is_regular_file(candidate, error)) {
+        auto absolute = fs::absolute(candidate, error);
+        if (!error) return absolute;
+    }
+    return std::nullopt;
+}
+
+static std::optional<fs::path> find_sibling_dll(const wchar_t* dll_name) {
+    for (DWORD capacity = MAX_PATH; capacity <= 32768;
+         capacity = std::min<DWORD>(capacity * 2, 32768)) {
+        std::wstring executable(capacity, L'\0');
+        DWORD size = GetModuleFileNameW(nullptr, executable.data(), capacity);
+        if (size == 0) break;
+        if (size < capacity) {
+            executable.resize(size);
+            return existing_dll(fs::path(executable).parent_path() / dll_name);
+        }
+        if (capacity == 32768) break;
+    }
+    return std::nullopt;
+}
+
+static std::optional<fs::path> find_dll_on_path(const wchar_t* dll_name) {
+    DWORD capacity = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (capacity == 0) return std::nullopt;
+    std::wstring paths(capacity, L'\0');
+    DWORD size = GetEnvironmentVariableW(L"PATH", paths.data(), capacity);
+    if (size == 0 || size >= capacity) return std::nullopt;
+    paths.resize(size);
+
+    std::size_t start = 0;
+    while (start < paths.size()) {
+        auto end = paths.find(L';', start);
+        auto directory = paths.substr(start, end == std::wstring::npos ? end : end - start);
+        if (directory.size() >= 2 && directory.front() == L'"' && directory.back() == L'"') {
+            directory = directory.substr(1, directory.size() - 2);
+        }
+        if (!directory.empty()) {
+            if (auto dll = existing_dll(fs::path(directory) / dll_name)) return dll;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return std::nullopt;
+}
+
+static std::optional<fs::path> find_dll_in_install_root(const fs::path& root, const wchar_t* dll_name) {
+    std::error_code error;
+    fs::directory_iterator entry(root, fs::directory_options::skip_permission_denied, error);
+    for (fs::directory_iterator end; !error && entry != end; entry.increment(error)) {
+        if (entry->path().filename().native().rfind(L"JLink", 0) == 0) {
+            if (auto dll = existing_dll(entry->path() / dll_name)) return dll;
+        }
+    }
+    return std::nullopt;
+}
+
+static std::optional<fs::path> read_install_path(HKEY root, const wchar_t* key) {
+    DWORD bytes = 0;
+    if (RegGetValueW(root, key, L"InstallPath", RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0) {
         return std::nullopt;
     }
-    
-    char buffer[MAX_PATH] = {0};
-    DWORD buffer_size = sizeof(buffer);
-    DWORD type = 0;
-    
-    LONG result = RegQueryValueExA(hSubKey, value_name.c_str(), NULL, &type,
-                                   reinterpret_cast<LPBYTE>(buffer), &buffer_size);
-    RegCloseKey(hSubKey);
-    
-    if (result == ERROR_SUCCESS && type == REG_SZ) {
-        return std::string(buffer);
+    std::wstring path(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(root, key, L"InstallPath", RRF_RT_REG_SZ, nullptr, path.data(), &bytes) != ERROR_SUCCESS ||
+        path.front() == L'\0') {
+        return std::nullopt;
     }
-    
+    return fs::path(path.c_str());
+}
+
+static std::optional<fs::path> find_installed_dll(const wchar_t* dll_name) {
+    const std::pair<HKEY, const wchar_t*> registry_locations[] = {
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\SEGGER\\J-Link"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\SEGGER\\J-Link"},
+        {HKEY_CURRENT_USER, L"SOFTWARE\\SEGGER\\J-Link"},
+    };
+    for (const auto& [root, key] : registry_locations) {
+        if (auto path = read_install_path(root, key)) {
+            if (auto dll = existing_dll(*path / dll_name)) return dll;
+            if (auto dll = find_dll_in_install_root(path->parent_path(), dll_name)) return dll;
+        }
+    }
+    for (const auto* root : {L"C:\\Program Files\\SEGGER", L"C:\\Program Files (x86)\\SEGGER"}) {
+        if (auto dll = find_dll_in_install_root(root, dll_name)) return dll;
+    }
     return std::nullopt;
 }
 
-static bool check_jlink_directory(const fs::path& dir, const std::string& dll_full) {
-    if (!fs::exists(dir) || !fs::is_directory(dir)) {
-        return false;
-    }
-    
-    for (const auto& entry : fs::directory_iterator(dir)) {
-        if (!entry.is_directory()) continue;
-        
-        std::string dir_name = entry.path().filename().string();
-        if (dir_name.find("JLink") == 0) {
-            fs::path lib_path = entry.path() / dll_full;
-            if (fs::exists(lib_path) && fs::is_regular_file(lib_path)) {
-                return true;
-            }
-        }
-    }
-    
-    return false;
+static fs::path find_library_windows() {
+    const wchar_t* dll_name = windows_dll_name();
+    // The offline package ships a reader and the DLL for the reader's architecture together.
+    if (auto dll = find_sibling_dll(dll_name)) return *dll;
+    if (auto dll = find_dll_on_path(dll_name)) return *dll;
+    if (auto dll = find_installed_dll(dll_name)) return *dll;
+    return {};
 }
 
-static std::vector<std::string> get_jlink_path_from_registry() {
-    static const std::vector<std::pair<HKEY, std::string>> registry_locations = {
-        {HKEY_LOCAL_MACHINE, "SOFTWARE\\SEGGER\\J-Link"},
-        {HKEY_LOCAL_MACHINE, "SOFTWARE\\Wow6432Node\\SEGGER\\J-Link"},
-        {HKEY_CURRENT_USER, "SOFTWARE\\SEGGER\\J-Link"}
-    };
-    
-    std::vector<std::string> found_paths;
-    
-    for (const auto& [hkey, subkey] : registry_locations) {
-        auto install_path = read_registry_string(hkey, subkey, "InstallPath");
-        if (install_path.has_value() && !install_path->empty()) {
-            found_paths.push_back(*install_path);
-        }
-    }
-    
-    return found_paths;
+extern "C" const wchar_t *jlink_find_lib_path(void) {
+    static const auto path = find_library_windows();
+    return path.empty() ? nullptr : path.c_str();
 }
-
-static std::optional<std::string> find_library_windows() {
-    const char* dll = get_appropriate_windows_sdk_name();
-    std::string dll_full = std::string(dll) + ".dll";
-    
-    // 1. 首先尝试从注册表查找
-    auto registry_paths = get_jlink_path_from_registry();
-    for (const auto& registry_path : registry_paths) {
-        fs::path segger_path = registry_path;
-        segger_path = segger_path.parent_path(); // 获取SEGGER目录
-        
-        if (check_jlink_directory(segger_path, dll_full)) {
-            for (const auto& entry : fs::directory_iterator(segger_path)) {
-                if (!entry.is_directory()) continue;
-                
-                std::string dir_name = entry.path().filename().string();
-                if (dir_name.find("JLink") == 0) {
-                    fs::path lib_path = entry.path() / dll_full;
-                    if (fs::exists(lib_path) && fs::is_regular_file(lib_path)) {
-                        return lib_path.string();
-                    }
-                }
-            }
-        }
-    }
-    
-    // 2. 查找常见的安装目录
-    static const std::vector<std::string> common_paths = {
-        "C:\\Program Files\\SEGGER",
-        "C:\\Program Files (x86)\\SEGGER"
-    };
-    
-    for (const auto& path : common_paths) {
-        if (check_jlink_directory(fs::path(path), dll_full)) {
-            for (const auto& entry : fs::directory_iterator(path)) {
-                if (!entry.is_directory()) continue;
-                
-                std::string dir_name = entry.path().filename().string();
-                if (dir_name.find("JLink") == 0) {
-                    fs::path lib_path = entry.path() / dll_full;
-                    if (fs::exists(lib_path) && fs::is_regular_file(lib_path)) {
-                        return lib_path.string();
-                    }
-                }
-            }
-        }
-    }
-    return std::nullopt;
-}
-#endif
+#else
 
 #if defined(__linux__)
 static std::optional<std::string> find_library_linux() {
@@ -251,28 +243,7 @@ static std::optional<std::string> find_library_darwin() {
 #endif
 // 尝试通过 ctypes 类似的方法查找（参考 Python 的 load_default）
 static std::optional<std::string> find_library_ctypes() {
-#if defined(_WIN32) || defined(_WIN64)
-    // Windows: 尝试从 PATH 环境变量查找
-    const char* dll = get_appropriate_windows_sdk_name();
-    std::string dll_full = std::string(dll) + ".dll";
-    
-    if (const char* path_env = std::getenv("PATH")) {
-        std::string path_str(path_env);
-        size_t pos = 0;
-        
-        while ((pos = path_str.find(';')) != std::string::npos) {
-            std::string path_item = path_str.substr(0, pos);
-            fs::path test_path = fs::path(path_item) / dll_full;
-            
-            if (fs::exists(test_path) && fs::is_regular_file(test_path)) {
-                return test_path.string();
-            }
-            
-            path_str.erase(0, pos + 1);
-        }
-    }
-    
-#elif defined(__linux__)
+#if defined(__linux__)
     // Linux: 尝试从 LD_LIBRARY_PATH 查找
     if (const char* ld_path = std::getenv("LD_LIBRARY_PATH")) {
         std::string ld_str(ld_path);
@@ -347,9 +318,7 @@ extern "C" const char *jlink_find_lib_path(void) {
     
     // 2. 如果没找到，进行平台特定的深度搜索
     if (!found_path) {
-#if defined(_WIN32) || defined(_WIN64)
-        found_path = find_library_windows();
-#elif defined(__linux__)
+#if defined(__linux__)
         found_path = find_library_linux();
 #elif defined(__APPLE__)
         found_path = find_library_darwin();
@@ -370,3 +339,4 @@ extern "C" const char *jlink_find_lib_path(void) {
     // 4. 没找到
     return NULL;
 }
+#endif

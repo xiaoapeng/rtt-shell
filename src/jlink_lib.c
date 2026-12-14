@@ -13,12 +13,14 @@
 #ifdef _WIN32
     #include <windows.h>
     #define DYNLIB_HANDLE HMODULE
-    #define DYNLIB_OPEN(path) LoadLibrary(path)
+    typedef wchar_t dynlib_path_char;
+    #define DYNLIB_OPEN(path) LoadLibraryW(path)
     #define DYNLIB_GET(handle, name) GetProcAddress(handle, name)
     #define DYNLIB_CLOSE(handle) FreeLibrary(handle)
 #else
     #include <dlfcn.h>
     #define DYNLIB_HANDLE void*
+    typedef char dynlib_path_char;
     #define DYNLIB_OPEN(path) dlopen(path, RTLD_LAZY)
     #define DYNLIB_GET(handle, name) dlsym(handle, name)
     #define DYNLIB_CLOSE(handle) dlclose(handle)
@@ -127,10 +129,10 @@ int JLINK_RTTERMINAL_Write(int channel, const char *data, int len){
 }
 
 
-extern const char *jlink_find_lib_path(void);
+extern const dynlib_path_char *jlink_find_lib_path(void);
 
 int jlink_lib_init(void){
-    const char *lib_path = jlink_find_lib_path();
+    const dynlib_path_char *lib_path = jlink_find_lib_path();
     if(!lib_path){
         /* 提醒客户 jlink 库未找到 */
         printf("jlink library not found.\n");

@@ -11,12 +11,19 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <thread>
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "cpp-terminal/key.hpp"
 #include "cpp-terminal/terminal.hpp"
@@ -52,6 +59,58 @@ static void terminal_display_record_quit_signal_handler(void){
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 }
+
+#ifndef _WIN32
+static std::atomic<int> s_process_signal{0};
+static sigset_t s_process_signals;
+static_assert(std::atomic<int>::is_always_lock_free, "The shutdown signal must be recorded without a lock");
+
+static void remember_process_signal(int signal) noexcept{
+    int unset = 0;
+    s_process_signal.compare_exchange_strong(unset, signal, std::memory_order_relaxed);
+}
+
+static bool install_process_signal_handlers(){
+    struct sigaction action{};
+    action.sa_handler = remember_process_signal;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&s_process_signals);
+    for(int signal : {SIGINT, SIGTERM, SIGHUP}){
+        sigaddset(&s_process_signals, signal);
+    }
+    // Worker threads inherit this mask. Only the signal watcher unmasks it:
+    // delivering a signal into cpp-terminal's input wait can wake an empty queue.
+    if(const int error = pthread_sigmask(SIG_BLOCK, &s_process_signals, nullptr)){
+        std::cerr << "Could not block RTT shutdown signals: " << std::strerror(error) << std::endl;
+        return false;
+    }
+    action.sa_mask = s_process_signals;
+    for(int signal : {SIGINT, SIGTERM, SIGHUP}){
+        if(sigaction(signal, &action, nullptr) < 0){
+            std::perror("Could not install RTT shutdown signal handler");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void watch_process_signals(){
+    if(const int error = pthread_sigmask(SIG_UNBLOCK, &s_process_signals, nullptr)){
+        std::cerr << "Could not unblock RTT shutdown signals: " << std::strerror(error) << std::endl;
+        s_session_failed.store(true);
+        terminal_display_record_quit_signal_handler();
+        return;
+    }
+    while(!s_input_finished.load()){
+        if(s_process_signal.load(std::memory_order_relaxed)){
+            terminal_display_record_quit_signal_handler();
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+#endif
 
 static void terminal_rtt_err_handler(jlink_rtt_error_type_t error_type){
     switch(error_type) {
@@ -126,7 +185,13 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
         return EXIT_FAILURE;
     }
 
+#ifndef _WIN32
+    std::thread signal_watcher;
+#endif
     try {
+#ifndef _WIN32
+        signal_watcher = std::thread(watch_process_signals);
+#endif
         Term::terminal.setOptions(Term::Option::NoMouseFocus, Term::Option::Raw, Term::Option::NoSignalKeys, Term::Option::Cursor);
         while(!s_req_stop.load()){
             Term::Event event = Term::read_event();
@@ -156,6 +221,10 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
     }
 
     s_input_finished.store(true);
+#ifndef _WIN32
+    if(signal_watcher.joinable())
+        signal_watcher.join();
+#endif
     // Quiesce the producer before flushing the recorder's pending data.
     if(jlink_rtt_stop() < 0){
         std::cerr << "JLINK_RTTERMINAL_Control RTT_CMD_STOP failed" << std::endl;
@@ -231,6 +300,10 @@ int main(int argc, char* argv[])
     const auto device = args["device"].as<std::string>();
     const auto address = args["addr"].as<unsigned long>();
     const auto range = args["range"].as<unsigned long>();
+#ifndef _WIN32
+    if(!install_process_signal_handlers())
+        return EXIT_FAILURE;
+#endif
     if(jlink_lib_init() < 0){
         std::cerr << "jlink_lib_init failed" << std::endl;
         jlink_lib_deinit();
@@ -246,5 +319,9 @@ int main(int argc, char* argv[])
                                rx_channel, address, range, log_file_path_cstr);
     JLINK_Close();
     jlink_lib_deinit();
+#ifndef _WIN32
+    if(const int signal = s_process_signal.load(std::memory_order_relaxed))
+        return 128 + signal;
+#endif
     return status;
 }
