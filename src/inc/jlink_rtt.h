@@ -32,7 +32,7 @@ extern int jlink_rtt_start(int tx_channel, int rx_channel, unsigned long addr, u
  * @brief  停止 J-Link RTT 功能
  * @return int              0 成功, -1 失败
  */
-extern void jlink_rtt_stop(void);
+extern int jlink_rtt_stop(void);
 
 /**
  * @brief  设置接收数据回调函数

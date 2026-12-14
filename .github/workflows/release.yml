@@ -29,15 +29,16 @@ jobs:
             executable: rtt-shell
             archive_format: tar.gz
             
+          # Keep the runner's Clang and Visual Studio STL versions compatible.
           - name: windows-x64
-            os: windows-latest
+            os: windows-2022
             preset: win-x64-release
             artifact_name: rtt-shell-windows-x64
             executable: rtt-shell.exe
             archive_format: zip
             
           - name: windows-x86
-            os: windows-latest
+            os: windows-2022
             preset: win-x86-release
             artifact_name: rtt-shell-windows-x86
             executable: rtt-shell.exe
@@ -82,6 +83,14 @@ jobs:
     - name: Build
       run: cmake --build build/${{ matrix.preset }} --config Release
 
+    - name: Verify RTT session with a simulated probe
+      if: matrix.name == 'macos-universal' || matrix.name == 'linux-x64'
+      run: python3 tests/test_rtt_session.py --binary build/${{ matrix.preset }}/${{ matrix.executable }}
+
+    - name: Verify the reader loads its neighboring Windows DLL
+      if: runner.os == 'Windows'
+      run: python3 tests/test_windows_probe_dll.py --binary build/${{ matrix.preset }}/${{ matrix.executable }}
+
     - name: Prepare Release Directory
       run: |
         RELEASE_DIR="release/${{ matrix.artifact_name }}"
@@ -89,7 +98,7 @@ jobs:
         cp build/${{ matrix.preset }}/${{ matrix.executable }} "$RELEASE_DIR/"
         
         # Linux 和 macOS 都需要增加执行权限
-        if [ "${{ matrix.os }}" != "windows-latest" ]; then
+        if [ "${{ runner.os }}" != "Windows" ]; then
           chmod +x "$RELEASE_DIR/${{ matrix.executable }}"
         fi
 

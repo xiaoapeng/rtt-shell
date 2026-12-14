@@ -13,12 +13,14 @@
 #ifdef _WIN32
     #include <windows.h>
     #define DYNLIB_HANDLE HMODULE
-    #define DYNLIB_OPEN(path) LoadLibrary(path)
+    typedef wchar_t dynlib_path_char;
+    #define DYNLIB_OPEN(path) LoadLibraryW(path)
     #define DYNLIB_GET(handle, name) GetProcAddress(handle, name)
     #define DYNLIB_CLOSE(handle) FreeLibrary(handle)
 #else
     #include <dlfcn.h>
     #define DYNLIB_HANDLE void*
+    typedef char dynlib_path_char;
     #define DYNLIB_OPEN(path) dlopen(path, RTLD_LAZY)
     #define DYNLIB_GET(handle, name) dlsym(handle, name)
     #define DYNLIB_CLOSE(handle) dlclose(handle)
@@ -31,10 +33,10 @@
 #endif
 
 static int  (JLINK_CALL *jlink_emu_select_by_usbsn)(unsigned int usbsn);
-static int  (JLINK_CALL *jlink_open)(void);
-static int  (JLINK_CALL *jlink_close)(void);
+static const char *(JLINK_CALL *jlink_open)(void);
+static void (JLINK_CALL *jlink_close)(void);
 static int  (JLINK_CALL *jlink_get_sn)(unsigned int *sn);
-static int  (JLINK_CALL *jlink_set_speed)(unsigned int speed);
+static void (JLINK_CALL *jlink_set_speed)(unsigned int speed);
 static int  (JLINK_CALL *jlink_tif_select)(int tif);
 static int  (JLINK_CALL *jlink_connect)(void);
 static int  (JLINK_CALL *jlink_exec_command)(const char *in, char *out, int size);
@@ -52,18 +54,17 @@ int JLINK_EMU_SelectByUSBSN(unsigned int usbsn){
     return -1;
 }
 
-int JLINK_Open(void){
+const char *JLINK_Open(void){
     if(jlink_open){
         return jlink_open();
     }
-    return -1;
+    return "J-Link Open function is unavailable";
 }
 
-int JLINK_Close(void){
+void JLINK_Close(void){
     if(jlink_close){
-        return jlink_close();
+        jlink_close();
     }
-    return -1;
 }
 
 int JLINK_GetSN(unsigned int *sn){
@@ -73,11 +74,10 @@ int JLINK_GetSN(unsigned int *sn){
     return -1;
 }
 
-int JLINK_SetSpeed(unsigned int speed){
+void JLINK_SetSpeed(unsigned int speed){
     if(jlink_set_speed){
-        return jlink_set_speed(speed);
+        jlink_set_speed(speed);
     }
-    return -1;
 }
 int JLINK_TIF_Select(int tif){
     if(jlink_tif_select){
@@ -129,10 +129,10 @@ int JLINK_RTTERMINAL_Write(int channel, const char *data, int len){
 }
 
 
-extern const char *jlink_find_lib_path(void);
+extern const dynlib_path_char *jlink_find_lib_path(void);
 
 int jlink_lib_init(void){
-    const char *lib_path = jlink_find_lib_path();
+    const dynlib_path_char *lib_path = jlink_find_lib_path();
     if(!lib_path){
         /* 提醒客户 jlink 库未找到 */
         printf("jlink library not found.\n");
