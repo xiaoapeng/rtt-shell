@@ -8,6 +8,9 @@
  * 
  */
 
+#include "terminal_display_record.h"
+
+#include <atomic>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -66,6 +69,7 @@ enum ehshell_escape_char{
 #define TERMINAL_ESCAPE_CHAR_PARSE_BUF_SIZE 64
 
 static std::ofstream s_log_file;
+static bool s_log_failed = false;
 static std::mutex s_mtx;
 static std::condition_variable s_cv;
 static std::queue<std::vector<char>> s_rtt_rx_queue;
@@ -79,9 +83,7 @@ static bool              s_is_new_line = true;
 static std::string       s_linebuf_current_time_str;
 static std::thread *s_thread = nullptr;
 
-extern "C" {
-    static void (*s_quit_signal_callback)(void);
-}
+static std::atomic<void (*)(void)> s_quit_signal_callback{nullptr};
 
 static inline int is_csi_final(uint8_t c){ return c >= 0x40 && c <= 0x7E; }
 static inline int is_middle_byte(uint8_t c){ return c >= 0x20 && c <= 0x2F; }
@@ -252,6 +254,23 @@ static void terminal_display_try_update_timestamp(void){
     std::cout << s_linebuf_current_time_str << ">>>  ";
 }
 
+static void terminal_display_record_log_line()
+{
+    if(!s_log_file.is_open() || s_log_failed)
+        return;
+
+    s_log_file << s_linebuf_current_time_str << ">>>  ";
+    if(!s_linebuf.empty())
+        s_log_file.write(s_linebuf.data(), static_cast<std::streamsize>(s_linebuf.size()));
+    s_log_file << '\n' << std::flush;
+    if(!s_log_file){
+        s_log_failed = true;
+        std::cerr << "RTT log write or flush failed" << std::endl;
+        if(auto callback = s_quit_signal_callback.load())
+            callback();
+    }
+}
+
 static void terminal_display_record_process_data(std::vector<char>& data)
 {
     enum ehshell_escape_char ch;
@@ -259,7 +278,7 @@ static void terminal_display_record_process_data(std::vector<char>& data)
     
     for(auto c : data){
         ch = ehshell_escape_char_parse(c);
-        if(ch <= 0xFF && (std::isprint(ch) || ch >= ESCAPE_CHAR_CTRL_UTF8_START)){
+        if(ch <= 0xFF && (std::isprint(ch) || ch == ESCAPE_CHAR_CTRL_TAB || ch >= ESCAPE_CHAR_CTRL_UTF8_START)){
             terminal_display_try_update_timestamp();
             std::cout << char(ch);
             /* 行buf s_linebuf_insert_pos处插入字符 */
@@ -282,15 +301,10 @@ static void terminal_display_record_process_data(std::vector<char>& data)
                     std::cout << "\b \b";
                 }
                 continue;
-            case ESCAPE_CHAR_CTRL_TAB:
-                terminal_display_try_update_timestamp();
-                std::cout << "\t";
-                continue;
             case ESCAPE_CHAR_CTRL_J_LF:
                 terminal_display_try_update_timestamp();
                 std::cout << "\n";
-                s_linebuf.push_back('\0');
-                s_log_file << s_linebuf_current_time_str << ">>>  " << (const char*)s_linebuf.data() << "\n" << std::flush;
+                terminal_display_record_log_line();
                 s_linebuf.clear();
                 s_linebuf_insert_pos = 0;
                 s_is_new_line = true;
@@ -324,37 +338,34 @@ static void terminal_display_record_process_data(std::vector<char>& data)
         }
     }
     std::cout << std::flush;
-    if(is_quit_sigint && s_quit_signal_callback)
-        s_quit_signal_callback();
+    if(is_quit_sigint){
+        if(auto callback = s_quit_signal_callback.load())
+            callback();
+    }
 }
 
 static void terminal_display_record_thread(void)
 {
     std::vector<char> data;
     while(true){
-        while(true){
+        {
             std::unique_lock<std::mutex> lck(s_mtx);
-
-            if(!s_rtt_rx_queue.empty()){
-                /* 合并queue里面的多个数据包到data */
-                while(!s_rtt_rx_queue.empty()){
-                    data.insert(data.end(), s_rtt_rx_queue.front().begin(), s_rtt_rx_queue.front().end());
-                    s_rtt_rx_queue.pop();
-                }
-                goto process_data;
+            s_cv.wait(lck, []{ return s_req_stop || !s_rtt_rx_queue.empty(); });
+            if(s_rtt_rx_queue.empty())
+                break;
+            while(!s_rtt_rx_queue.empty()){
+                const auto& chunk = s_rtt_rx_queue.front();
+                data.insert(data.end(), chunk.begin(), chunk.end());
+                s_rtt_rx_queue.pop();
             }
-
-            if(s_req_stop)
-                goto stop;
-
-            s_cv.wait(lck);
         }
-    process_data:
         terminal_display_record_process_data(data);
         data.clear();
     }
-stop:
-    return ;
+
+    // Preserve the last displayed line when the target did not send a newline.
+    if(!s_linebuf.empty())
+        terminal_display_record_log_line();
 }
 
 
@@ -363,11 +374,11 @@ extern "C"{
 
 int terminal_display_record_start(const char* log_file_path)
 {
+    s_log_failed = false;
     if(log_file_path){
-        /* 检查路径是否存在，不存在则创建，存在就正常打开并追加写入 */
-        s_log_file = std::ofstream(log_file_path, std::ios::out | std::ios::app);
-        if(!s_log_file.is_open()){
-            std::printf("open log file %s failed\n", log_file_path);
+        s_log_file.open(log_file_path, std::ios::out | std::ios::app);
+        if(!s_log_file){
+            std::cerr << "open log file " << log_file_path << " failed" << std::endl;
             return -1;
         }
     }
@@ -385,10 +396,13 @@ int terminal_display_record_start(const char* log_file_path)
     return 0;
 }
 
-void terminal_display_record_stop()
+int terminal_display_record_stop()
 {
     if(s_thread){
-        s_req_stop = true;
+        {
+            std::lock_guard<std::mutex> lck(s_mtx);
+            s_req_stop = true;
+        }
         s_cv.notify_one();
         s_thread->join();
         delete s_thread;
@@ -396,7 +410,12 @@ void terminal_display_record_stop()
     }
     if(s_log_file.is_open()){
         s_log_file.close();
+        if(!s_log_file && !s_log_failed){
+            std::cerr << "RTT log close failed" << std::endl;
+            s_log_failed = true;
+        }
     }
+    return s_log_failed ? -1 : 0;
 }
 
 
@@ -405,6 +424,8 @@ void terminal_display_record_write(const char* data, size_t size){
         return;
     }
     std::unique_lock<std::mutex> lck(s_mtx);
+    if(s_req_stop)
+        return;
     s_rtt_rx_queue.push(std::vector<char>(data, data + size));
     s_cv.notify_one();
 }

@@ -82,6 +82,10 @@ jobs:
     - name: Build
       run: cmake --build build/${{ matrix.preset }} --config Release
 
+    - name: Verify RTT session with a simulated probe
+      if: matrix.name == 'macos-universal'
+      run: python3 tests/test_rtt_session.py --binary build/${{ matrix.preset }}/${{ matrix.executable }}
+
     - name: Prepare Release Directory
       run: |
         RELEASE_DIR="release/${{ matrix.artifact_name }}"

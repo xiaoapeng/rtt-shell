@@ -26,7 +26,6 @@
 
 // Ctrl+C 超时检测相关参数
 #define CTRL_C_TIMEOUT_MS 200        // Ctrl+C 超时时间
-#define CTRL_C_ISOLATION_MS 50       // Ctrl+C 前后隔离时间
 #define CTRL_C_CHAR 0x03             // Ctrl+C 的ASCII码
 
 static int s_rtt_up_buffer_num = 0;
@@ -37,14 +36,11 @@ static std::mutex s_mtx;
 static std::condition_variable s_cv;
 static std::queue<std::vector<char>> s_rtt_rx_queue;
 static char s_rtt_rx_buf[1024];
-static bool s_req_stop = false;
+static std::atomic<bool> s_req_stop{false};
 static std::thread *s_rtt_thread = nullptr;
 
 // Ctrl+C 超时检测相关变量
-static std::atomic<bool> s_ctrl_c_pending{false};
 static std::atomic<std::chrono::steady_clock::time_point> s_ctrl_c_sent_time{};
-static std::atomic<std::chrono::steady_clock::time_point> s_last_data_time{};
-static std::atomic<bool> s_ctrl_c_timeout_active{false};
 
 extern "C" { 
     static void (*s_rx_cb)(const char *data, size_t len) = nullptr;
@@ -53,26 +49,14 @@ extern "C" {
 
 // 超时检测线程函数
 static void timeout_thread(void) {
-    while (!s_req_stop) {
-        if (s_ctrl_c_pending.load() && s_ctrl_c_timeout_active.load()) {
-            auto now = std::chrono::steady_clock::now();
-            auto sent_time = s_ctrl_c_sent_time.load();
-            
-            if (sent_time != std::chrono::steady_clock::time_point{} &&
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - sent_time).count() >= CTRL_C_TIMEOUT_MS) {
-                
-                // 超时发生，调用错误回调
-                if (s_err_cb) {
-                    s_err_cb(RTT_ERROR_CTRL_C_TIMEOUT);
-                }
-                
-                // 重置状态
-                s_ctrl_c_pending.store(false);
-                s_ctrl_c_timeout_active.store(false);
-                s_ctrl_c_sent_time.store(std::chrono::steady_clock::time_point{});
-            }
+    const auto no_pending_request = std::chrono::steady_clock::time_point{};
+    while (!s_req_stop.load()) {
+        auto sent_time = s_ctrl_c_sent_time.load();
+        if (sent_time != no_pending_request &&
+            std::chrono::steady_clock::now() - sent_time >= std::chrono::milliseconds(CTRL_C_TIMEOUT_MS) &&
+            s_ctrl_c_sent_time.compare_exchange_strong(sent_time, no_pending_request) && s_err_cb) {
+            s_err_cb(RTT_ERROR_CTRL_C_TIMEOUT);
         }
-        
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -96,6 +80,8 @@ static void rtt_thread(void){
     while(true){
         while(true){
             std::unique_lock<std::mutex> lck(s_mtx);
+            if(s_req_stop.load())
+                goto quit;
             if(write_state == RTT_SEND_TRY_WRITE && (!s_rtt_rx_queue.empty() || !data.empty())){
                 /* 合并queue里面的多个数据包到data */
                 while(!s_rtt_rx_queue.empty()){
@@ -104,9 +90,6 @@ static void rtt_thread(void){
                 }
                 goto process_data;
             }
-            if(s_req_stop)
-                goto quit;
-
             if(read_state == RTT_RECV_TRY_READ)
                 goto process_read;
             
@@ -123,36 +106,31 @@ static void rtt_thread(void){
         }else if(ret == 0){
             write_state = RTT_SEND_BLOCK;
         }else{
-            std::printf("JLINK_RTTERMINAL_Write, tx_channel = %d, data.size() = %d ret = %d\n",
-                 s_rtt_tx_channel, (int)data.size(), ret);
+            std::fprintf(stderr, "JLINK_RTTERMINAL_Write, tx_channel = %d, data.size() = %zu ret = %d\n",
+                         s_rtt_tx_channel, data.size(), ret);
             if(s_err_cb)
                 s_err_cb(RTT_ERROR_WRITE_FAILED);
+            goto quit;
         }
         continue;
     }
     process_read:
         int len = JLINK_RTTERMINAL_Read(s_rtt_rx_channel, s_rtt_rx_buf, sizeof(s_rtt_rx_buf));
         if(len > 0){
-            // 收到下位机回复，重置Ctrl+C超时状态
-            if (s_ctrl_c_pending.load()) {
-                s_ctrl_c_pending.store(false);
-                s_ctrl_c_timeout_active.store(false);
-                s_ctrl_c_sent_time.store(std::chrono::steady_clock::time_point{});
-            }
-            
             if(s_rx_cb)
                 s_rx_cb(s_rtt_rx_buf, size_t(len));
         }else if(len == 0){
             read_state = RTT_RECV_IDLE;
         }else{
-            std::printf("JLINK_RTTERMINAL_Read, rx_channel = %d, len = %d\n", s_rtt_rx_channel, len);
+            std::fprintf(stderr, "JLINK_RTTERMINAL_Read, rx_channel = %d, len = %d\n", s_rtt_rx_channel, len);
             if(s_err_cb)
                 s_err_cb(RTT_ERROR_READ_FAILED);
+            goto quit;
         }
         continue;
     }
 quit:
-    s_req_stop = true;
+    s_req_stop.store(true);
     timeout_detector.join();
     return ;
 }
@@ -169,10 +147,7 @@ int jlink_rtt_start(int tx_channel, int rx_channel, unsigned long addr, unsigned
     s_rtt_down_buffer_num = -1;
     
     // 初始化Ctrl+C检测状态
-    s_ctrl_c_pending.store(false);
-    s_ctrl_c_timeout_active.store(false);
     s_ctrl_c_sent_time.store(std::chrono::steady_clock::time_point{});
-    s_last_data_time.store(std::chrono::steady_clock::time_point{});
     
     if(addr && range){
         std::snprintf(cmd, sizeof(cmd), "SetRTTSearchRanges %#lx %#lx", addr, range);
@@ -245,19 +220,20 @@ int jlink_rtt_start(int tx_channel, int rx_channel, unsigned long addr, unsigned
     }
     s_rtt_tx_channel = tx_channel;
 
-    s_req_stop = false;
+    s_req_stop.store(false);
     s_rtt_rx_queue = std::queue<std::vector<char>>();
     // 启动接收线程
     s_rtt_thread = new std::thread(rtt_thread);
     return 0;
 }
 
-void jlink_rtt_stop(void){
-    s_req_stop = true;
+int jlink_rtt_stop(void){
+    s_req_stop.store(true);
+    s_cv.notify_one();
     s_rtt_thread->join();
     delete s_rtt_thread;
     s_rtt_thread = nullptr;
-    JLINK_RTTERMINAL_Control(RTT_CMD_STOP, NULL);
+    return JLINK_RTTERMINAL_Control(RTT_CMD_STOP, NULL);
 }
 
 void jlink_rtt_set_recv_callback(void (*rx_cb)(const char *data, size_t len)){
@@ -279,28 +255,11 @@ int jlink_rtt_transmit(const char *data, int len){
     }
 
     std::unique_lock<std::mutex> lck(s_mtx);
-        
-    
-    // 检查是否是单独的Ctrl+C信号
-    if (len == 1 && data[0] == CTRL_C_CHAR) {
-        auto now = std::chrono::steady_clock::now();
-        auto last_data = s_last_data_time.load();
-        
-        // 检查前后50ms内是否有其他数据
-        if (last_data != std::chrono::steady_clock::time_point{} &&
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_data).count() < CTRL_C_ISOLATION_MS) {
-            // 不是单独的Ctrl+C，正常处理
-        } else {
-            // 是单独的Ctrl+C信号
-            s_ctrl_c_pending.store(true);
-            s_ctrl_c_sent_time.store(now);
-            s_ctrl_c_timeout_active.store(true);
-        }
-    }
-    
-    // 更新最后数据时间
-    s_last_data_time.store(std::chrono::steady_clock::now());
-    
+    // A Ctrl+C acknowledgment is handled by the recorder. Ordinary RTT
+    // traffic must not cancel the deadline for closing the session.
+    if (len == 1 && data[0] == CTRL_C_CHAR)
+        s_ctrl_c_sent_time.store(std::chrono::steady_clock::now());
+
     s_rtt_rx_queue.push(std::vector<char>(data, data + len));
     s_cv.notify_one();
     return len;

@@ -10,6 +10,8 @@
 #ifndef _TERMINAL_DISPLAY_RECORD_H_
 #define _TERMINAL_DISPLAY_RECORD_H_
 
+#include <stddef.h>
+
 
 #ifdef __cplusplus
 #if __cplusplus
@@ -26,9 +28,10 @@ extern "C"{
 extern int terminal_display_record_start(const char* log_file_path);
 
 /**
- * @brief 停止终端显示记录功能
+ * @brief 停止终端显示并保存尚未换行的日志
+ * @return int 0 成功 -1 日志写入或关闭失败
  */
-extern void terminal_display_record_stop(void);
+extern int terminal_display_record_stop(void);
 
 /**
  * @brief 写入数据到终端显示记录程序

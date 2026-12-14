@@ -31,10 +31,10 @@
 #endif
 
 static int  (JLINK_CALL *jlink_emu_select_by_usbsn)(unsigned int usbsn);
-static int  (JLINK_CALL *jlink_open)(void);
-static int  (JLINK_CALL *jlink_close)(void);
+static const char *(JLINK_CALL *jlink_open)(void);
+static void (JLINK_CALL *jlink_close)(void);
 static int  (JLINK_CALL *jlink_get_sn)(unsigned int *sn);
-static int  (JLINK_CALL *jlink_set_speed)(unsigned int speed);
+static void (JLINK_CALL *jlink_set_speed)(unsigned int speed);
 static int  (JLINK_CALL *jlink_tif_select)(int tif);
 static int  (JLINK_CALL *jlink_connect)(void);
 static int  (JLINK_CALL *jlink_exec_command)(const char *in, char *out, int size);
@@ -52,18 +52,17 @@ int JLINK_EMU_SelectByUSBSN(unsigned int usbsn){
     return -1;
 }
 
-int JLINK_Open(void){
+const char *JLINK_Open(void){
     if(jlink_open){
         return jlink_open();
     }
-    return -1;
+    return "J-Link Open function is unavailable";
 }
 
-int JLINK_Close(void){
+void JLINK_Close(void){
     if(jlink_close){
-        return jlink_close();
+        jlink_close();
     }
-    return -1;
 }
 
 int JLINK_GetSN(unsigned int *sn){
@@ -73,11 +72,10 @@ int JLINK_GetSN(unsigned int *sn){
     return -1;
 }
 
-int JLINK_SetSpeed(unsigned int speed){
+void JLINK_SetSpeed(unsigned int speed){
     if(jlink_set_speed){
-        return jlink_set_speed(speed);
+        jlink_set_speed(speed);
     }
-    return -1;
 }
 int JLINK_TIF_Select(int tif){
     if(jlink_tif_select){
