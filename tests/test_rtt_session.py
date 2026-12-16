@@ -196,6 +196,80 @@ class RttSessionTests(unittest.TestCase):
             self.assertEqual(logged.count(complete), 1, logged)
             self.assertLess(logged.index(complete), logged.index(PARTIAL), logged)
 
+    def test_run_uses_existing_probe_and_returns_to_keyboard(self):
+        script = self.directory / "pipe client.py"
+        script.write_text("""
+import sys
+assert sys.argv[1:] == ['with spaces', '$HOME']
+sys.stdout.write('k')
+sys.stdout.flush()
+assert sys.stdin.buffer.readline() == b'RTT test complete line\\n'
+print('child received data', file=sys.stderr)
+""")
+        with self.terminal() as terminal:
+            terminal.send_first_key(b"\035")
+            terminal.require_output(b"rtt> ")
+            terminal.send(f'run "{sys.executable}" "pipe client.py" "with spaces" $HOME\r'.encode())
+            terminal.require_output(b"child received data")
+            terminal.require_output(b"run exited 0")
+            terminal.send(b"p")
+            terminal.require_output(PARTIAL)
+            terminal.send(b"\003")
+            self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
+            self.assertEqual(terminal.output.count(b"TEST: fake probe opened"), 1)
+
+    def test_run_drains_final_partial_write_and_recovers_from_launch_failure(self):
+        with self.terminal() as terminal:
+            terminal.send_first_key(b"\035")
+            terminal.require_output(b"rtt> ")
+            terminal.send(b"run ./missing-program\r")
+            terminal.require_output(b"Cannot launch ./missing-program")
+            terminal.send(b"\035")
+            terminal.until(lambda: terminal.output.count(b"rtt> ") == 2, "local prompt did not reopen")
+            terminal.send(f"""run "{sys.executable}" -c "print('!p')"\r""".encode())
+            terminal.require_output(b"TEST: transmitted 21")
+            terminal.require_output(b"TEST: transmitted 70")
+            terminal.require_output(b"run exited 0")
+            terminal.send(b"\003")
+            self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
+
+    def test_run_handles_closed_stdin_and_nonzero_exit(self):
+        script = self.directory / "close.py"
+        script.write_text("""
+import os, time
+os.close(0)
+os.write(1, b'k')
+time.sleep(0.1)
+raise SystemExit(7)
+""")
+        with self.terminal() as terminal:
+            terminal.send_first_key(b"\035")
+            terminal.require_output(b"rtt> ")
+            terminal.send(f'run "{sys.executable}" close.py\r'.encode())
+            terminal.require_output(b"TEST: transmitted 6b")
+            terminal.require_output(b"run exited 7")
+            terminal.send(b"p")
+            terminal.require_output(PARTIAL)
+            terminal.send(b"\003")
+            self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
+
+    def test_run_cancel_does_not_send_ctrl_c_or_interactive_input(self):
+        script = self.directory / "sleep.py"
+        script.write_text("import sys,time; print('sleeping', file=sys.stderr); time.sleep(60)")
+        with self.terminal() as terminal:
+            terminal.send_first_key(b"\035")
+            terminal.require_output(b"rtt> ")
+            terminal.send(f'run "{sys.executable}" sleep.py\r'.encode())
+            terminal.require_output(b"sleeping")
+            terminal.send(b"p")
+            terminal.send(b"\003")
+            terminal.require_output(b"run cancelled")
+            self.assertNotIn(b"TEST: transmitted", terminal.output)
+            terminal.send(b"k")
+            terminal.require_output(COMPLETE)
+            terminal.send(b"\003")
+            self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
+
     def test_ctrl_c_keeps_live_complete_and_partial_lines_and_sends_keyboard_input(self):
         with self.terminal() as terminal:
             self.start_record(terminal, complete=True)

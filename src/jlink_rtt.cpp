@@ -19,6 +19,7 @@
 
 #include "jlink_api.h"
 #include "jlink_rtt.h"
+#include "session_run.hpp"
 
 #define RTT_FIND_BUFFER_MAX_RETRY_COUNT 100
 #define RTT_FIND_BUFFER_DOWN_MAX_RETRY_COUNT 10
@@ -78,6 +79,10 @@ static void rtt_thread(void){
     std::thread timeout_detector(timeout_thread);
     
     while(true){
+        if (!session_run::pump(s_rtt_tx_channel)) {
+            if (s_err_cb) s_err_cb(RTT_ERROR_WRITE_FAILED);
+            goto quit;
+        }
         while(true){
             std::unique_lock<std::mutex> lck(s_mtx);
             if(s_req_stop.load())
@@ -117,7 +122,7 @@ static void rtt_thread(void){
     process_read:
         int len = JLINK_RTTERMINAL_Read(s_rtt_rx_channel, s_rtt_rx_buf, sizeof(s_rtt_rx_buf));
         if(len > 0){
-            if(s_rx_cb)
+            if(!session_run::receive(s_rtt_rx_buf, size_t(len)) && s_rx_cb)
                 s_rx_cb(s_rtt_rx_buf, size_t(len));
         }else if(len == 0){
             read_state = RTT_RECV_IDLE;

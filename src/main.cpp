@@ -34,6 +34,7 @@
 #include "jlink_lib.h"
 #include "jlink_api.h"
 #include "jlink_rtt.h"
+#include "session_run.hpp"
 #include "terminal_display_record.h"
 
 
@@ -71,6 +72,10 @@ static void remember_process_signal(int signal) noexcept{
 }
 
 static bool install_process_signal_handlers(){
+    // cpp-terminal treats SIGCHLD as a fatal signal. The run bridge reaps
+    // its own children and must leave the interactive terminal intact.
+    std::signal(SIGCHLD, SIG_DFL);
+    std::signal(SIGPIPE, SIG_IGN); // Treat early child stdin closure as EPIPE.
     struct sigaction action{};
     action.sa_handler = remember_process_signal;
     action.sa_flags = SA_RESTART;
@@ -201,14 +206,14 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
                 case Term::Event::Type::Key:{
                     Term::Key key(event);
                     if(auto escape = key_to_escape(key); escape.has_value()){
-                        jlink_rtt_transmit(escape->c_str(), int(escape->size()));
+                        session_run::keyboard(*escape, tx_channel >= 0);
                         break;
                     }
                     [[fallthrough]];
                 }
                 case Term::Event::Type::CopyPaste:{
                     std::string key_str(event);
-                    jlink_rtt_transmit(key_str.c_str(), int(key_str.size()));
+                    session_run::keyboard(key_str, tx_channel >= 0);
                     break;
                 }
                 default:
@@ -230,6 +235,7 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
         std::cerr << "JLINK_RTTERMINAL_Control RTT_CMD_STOP failed" << std::endl;
         s_session_failed.store(true);
     }
+    session_run::shutdown();
     if(terminal_display_record_stop() < 0){
         s_session_failed.store(true);
     }
@@ -257,7 +263,8 @@ int main(int argc, char* argv[])
     cxxopts::ParseResult args = options.parse(argc, argv);
 
     if(args.count("help")){
-        std::cout << options.help() << std::endl;
+        std::cout << options.help() << "\nCtrl+] opens the local prompt: run PROGRAM [ARG ...]\n"
+                  << "Ctrl+C cancels the running program and returns to RTT." << std::endl;
         return 0;
     }
     if(args.count("version")){
