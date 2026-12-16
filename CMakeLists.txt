@@ -37,6 +37,7 @@ add_subdirectory(extern/cpp-terminal)
 
 add_executable(${PROJECT_NAME} 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/session_run.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/jlink_lib.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/jlink_find_lib.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/jlink_rtt.cpp

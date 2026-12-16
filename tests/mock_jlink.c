@@ -111,6 +111,8 @@ int JLINK_RTTERMINAL_Write(int channel, const char *data, int length)
 {
     (void)channel;
     if (length > 0) {
+        if (data[0] == '!' && length > 1)
+            length = 1; /* exercise partial writes by a short-lived child */
         pending_key = data[0];
         fprintf(stderr, "TEST: transmitted %02x\n", (unsigned char)pending_key);
     }
