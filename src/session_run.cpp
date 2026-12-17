@@ -24,6 +24,7 @@ namespace {
 std::mutex lock;
 bool running = false;
 bool cancelled = false;
+bool shared_client = false;
 std::string pending;
 std::string output;
 
@@ -138,6 +139,12 @@ std::vector<std::string> parse(const std::string& text) {
 }
 } // namespace
 
+bool set_shared_client(bool connected) {
+    std::lock_guard<std::mutex> guard(lock);
+    shared_client = connected;
+    return running;
+}
+
 void keyboard(const std::string& bytes, bool writable) {
     static bool prompt = false;
     static std::string line;
@@ -167,6 +174,7 @@ void keyboard(const std::string& bytes, bool writable) {
             if (!execute) return;
             if (args.empty()) std::fprintf(stderr, "Usage: run PROGRAM [ARG ...]\r\n");
             else if (!writable) std::fprintf(stderr, "No RTT transmit channel\r\n");
+            else if (shared_client) std::fprintf(stderr, "An IPC client is using the RTT session\r\n");
             else if (!launch(args)) std::fprintf(stderr, "Cannot launch %s\r\n", args[0].c_str());
             else running = true;
             return;
