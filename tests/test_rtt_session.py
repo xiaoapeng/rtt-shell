@@ -159,12 +159,14 @@ class RttSessionTests(unittest.TestCase):
         self.log.write_bytes(PREVIOUS)
 
     @contextmanager
-    def terminal(self, log=None, file_size_limit=None, probe_open_failure=False):
+    def terminal(self, log=None, file_size_limit=None, probe_open_failure=False, shared=False):
         argv = [str(BINARY), "--device", "RTT_TEST_NO_HARDWARE", "--if", "swd",
                 "--addr", "0x20001000", "--out_log", (log or self.log).name]
         env = dict(self.env)
         if probe_open_failure:
             env["RTT_TEST_OPEN_FAILURE"] = "1"
+        if shared:
+            env["RTT_TEST_SHARED"] = "1"
         terminal = Terminal(argv, self.directory, env, file_size_limit)
         try:
             terminal.require_output(b"TEST: fake probe opened")
@@ -217,6 +219,55 @@ print('child received data', file=sys.stderr)
             terminal.send(b"\003")
             self.assertEqual(terminal.wait_for_exit(), 0, terminal.output)
             self.assertEqual(terminal.output.count(b"TEST: fake probe opened"), 1)
+
+    def test_shared_client_waits_for_the_keyboard_and_reattaches(self):
+        with self.terminal(shared=True) as terminal:
+            terminal.send_first_key(b"manual")
+            terminal.require_output(b"TEST: typed 6c")
+            client = subprocess.Popen([str(BINARY), "--connect", str(terminal.pid)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=self.env)
+            events = bytearray()
+
+            def expect_event(event):
+                deadline = time.monotonic() + 5
+                while event not in events.splitlines(keepends=True):
+                    timeout = max(0, deadline - time.monotonic())
+                    self.assertTrue(select.select([client.stdout], [], [], timeout)[0], events)
+                    data = os.read(client.stdout.fileno(), 8192)
+                    self.assertTrue(data, events)
+                    events.extend(data)
+
+            try:
+                expect_event(b"ready\n")
+                client.stdin.write(b"line script-command\n")
+                client.stdin.flush()
+                self.assertFalse(select.select([client.stdout], [], [], 0.2)[0],
+                                 "IPC command entered an unfinished keyboard line")
+                terminal.send(b"\r")
+                expect_event(b"sent\n")
+                expect_event(b"rx " + b"executed: script-command\n".hex().encode() + b"\n")
+                terminal.require_output(b"executed: manual")
+                terminal.require_output(b"executed: script-command")
+                self.assertLess(terminal.output.index(b"executed: manual"),
+                                terminal.output.index(b"executed: script-command"))
+
+                terminal.send(b"discardz")
+                terminal.require_output(b"TEST: typed 7a")
+                client.stdin.write(b"switch 0x20002000 reset\n")
+                client.stdin.flush()
+                self.assertFalse(select.select([client.stdout], [], [], 0.1)[0], events)
+                terminal.send(b"\003")
+                expect_event(b"attached\n")
+                expect_event(b"rx " + b"new RTT address\n".hex().encode() + b"\n")
+                terminal.require_output(b"new RTT address")
+                terminal.require_output(b"^C")
+                terminal.send(b"after-reset\r")
+                terminal.require_output(b"executed: after-reset")
+                self.assertEqual(terminal.output.count(b"TEST: fake probe opened"), 1)
+            finally:
+                client.terminate()
+                client.communicate(timeout=5)
 
     def test_run_drains_final_partial_write_and_recovers_from_launch_failure(self):
         with self.terminal() as terminal:

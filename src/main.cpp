@@ -23,6 +23,9 @@
 
 #ifndef _WIN32
 #include <pthread.h>
+#include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 #include "cpp-terminal/key.hpp"
@@ -34,6 +37,7 @@
 #include "jlink_lib.h"
 #include "jlink_api.h"
 #include "jlink_rtt.h"
+#include "session_ipc.hpp"
 #include "session_run.hpp"
 #include "terminal_display_record.h"
 
@@ -160,7 +164,8 @@ static std::optional<std::string> key_to_escape(Term::Key key){
 
 
 static int run_rtt(const std::string& device, int interface, unsigned speed, int tx_channel, int rx_channel,
-                   unsigned long address, unsigned long range, const char* log_path){
+                   unsigned long address, unsigned long range, const char* log_path,
+                   const std::optional<std::string>& requested_session){
     if(JLINK_ExecCommand(("device=" + device).c_str(), nullptr, 0) < 0){
         std::cerr << "JLINK_ExecCommand failed to select device " << device << std::endl;
         return EXIT_FAILURE;
@@ -183,9 +188,24 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
         std::cerr << "terminal_display_record_start failed" << std::endl;
         return EXIT_FAILURE;
     }
+    if(tx_channel >= 0){
+#ifdef _WIN32
+        const auto pid = _getpid();
+#else
+        const auto pid = getpid();
+#endif
+        const std::string name = requested_session.value_or(std::to_string(pid));
+        if(session_ipc::start(name)){
+            std::cerr << "RTT session: " << name << '\n';
+        }else if(requested_session){
+            terminal_display_record_stop();
+            return EXIT_FAILURE;
+        }
+    }
     if(jlink_rtt_start(tx_channel, rx_channel, address, range) < 0){
         std::cerr << "jlink_rtt_start failed" << std::endl;
         s_input_finished.store(true);
+        session_ipc::stop();
         terminal_display_record_stop();
         return EXIT_FAILURE;
     }
@@ -236,6 +256,7 @@ static int run_rtt(const std::string& device, int interface, unsigned speed, int
         s_session_failed.store(true);
     }
     session_run::shutdown();
+    session_ipc::stop();
     if(terminal_display_record_stop() < 0){
         s_session_failed.store(true);
     }
@@ -258,6 +279,8 @@ int main(int argc, char* argv[])
         ("r,range", "RTT range (0xXXXXXXXX)", cxxopts::value<unsigned long>()->default_value("0"))
         ("v,version", "Print version")
         ("l,out_log", "Output log file name", cxxopts::value<std::string>())
+        ("session", "Local IPC session name (default: process ID)", cxxopts::value<std::string>())
+        ("connect", "Relay IPC for an existing RTT session on stdin/stdout", cxxopts::value<std::string>())
         ;
 
     cxxopts::ParseResult args = options.parse(argc, argv);
@@ -271,6 +294,8 @@ int main(int argc, char* argv[])
         std::cout << "rtt-shell version: " << RTT_SHELL_VERSION << std::endl;
         return 0;
     }
+    if(args.count("connect"))
+        return session_ipc::client(args["connect"].as<std::string>());
     std::string if_name = to_lower_locale(args["if"].as<std::string>());
 
     if(if_name == "jtag"){
@@ -290,6 +315,14 @@ int main(int argc, char* argv[])
     }
     rx_channel = channel[0];
     tx_channel = channel[1];
+    std::optional<std::string> requested_session;
+    if(args.count("session")){
+        if(tx_channel < 0){
+            std::cerr << "A named IPC session needs an RTT transmit channel\n";
+            return EXIT_FAILURE;
+        }
+        requested_session = args["session"].as<std::string>();
+    }
 
     std::string log_file_path;
     const char *log_file_path_cstr = nullptr;
@@ -323,7 +356,7 @@ int main(int argc, char* argv[])
     }
 
     const int status = run_rtt(device, if_type, static_cast<unsigned>(speed), tx_channel,
-                               rx_channel, address, range, log_file_path_cstr);
+                               rx_channel, address, range, log_file_path_cstr, requested_session);
     JLINK_Close();
     jlink_lib_deinit();
 #ifndef _WIN32

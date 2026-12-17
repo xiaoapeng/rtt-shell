@@ -42,6 +42,10 @@ void *dlopen(const char *path, int mode)
 
 static char pending_key;
 static int fail_next_read;
+static int shared_session;
+static char shared_input[256];
+static size_t shared_length;
+static char shared_reply[320];
 
 int JLINK_EMU_SelectByUSBSN(unsigned int serial)
 {
@@ -51,6 +55,7 @@ int JLINK_EMU_SelectByUSBSN(unsigned int serial)
 
 const char *JLINK_Open(void)
 {
+    shared_session = getenv("RTT_TEST_SHARED") != NULL;
     fprintf(stderr, "TEST: fake probe opened\n");
     return getenv("RTT_TEST_OPEN_FAILURE") ? "TEST: simulated probe open failure" : NULL;
 }
@@ -88,6 +93,8 @@ int JLINK_ExecCommand(const char *command, char *result, int length)
         result[0] = '\0';
     if (strncmp(command, "SetRTTAddr ", 11) == 0)
         fprintf(stderr, "TEST: %s\n", command);
+    if (shared_session && strcmp(command, "SetRTTAddr 0x20002000") == 0)
+        snprintf(shared_reply, sizeof(shared_reply), "new RTT address\n");
     return 0;
 }
 
@@ -110,6 +117,22 @@ int JLINK_RTTERMINAL_Control(enum rtt_cmd command, void *parameter)
 int JLINK_RTTERMINAL_Write(int channel, const char *data, int length)
 {
     (void)channel;
+    if (shared_session && length > 0) {
+        // One byte per call, with an echo to prove precisely when editing starts.
+        const unsigned char byte = (unsigned char)data[0];
+        fprintf(stderr, "TEST: typed %02x\n", byte);
+        if (byte == '\r' || byte == '\n' || byte == 3) {
+            shared_input[shared_length] = '\0';
+            if (byte == 3)
+                snprintf(shared_reply, sizeof(shared_reply), "\003^C\n");
+            else
+                snprintf(shared_reply, sizeof(shared_reply), "executed: %s\n", shared_input);
+            shared_length = 0;
+        } else if (shared_length < sizeof(shared_input) - 1) {
+            shared_input[shared_length++] = (char)byte;
+        }
+        return 1;
+    }
     if (length > 0) {
         if (data[0] == '!' && length > 1)
             length = 1; /* exercise partial writes by a short-lived child */
@@ -122,6 +145,13 @@ int JLINK_RTTERMINAL_Write(int channel, const char *data, int length)
 int JLINK_RTTERMINAL_Read(int channel, char *result, int capacity)
 {
     (void)channel;
+    if (shared_session) {
+        const size_t length = strlen(shared_reply);
+        if (length > (size_t)capacity) return -1;
+        memcpy(result, shared_reply, length);
+        shared_reply[0] = '\0';
+        return (int)length;
+    }
     if (fail_next_read || pending_key == 'f') {
         fail_next_read = 0;
         pending_key = 0;
